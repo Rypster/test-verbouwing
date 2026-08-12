@@ -6,6 +6,7 @@ import {
   DoorOpen,
   AppWindow,
   Scissors,
+  Split,
   Image as ImageIcon,
   Eraser,
   Grid,
@@ -125,6 +126,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({ state, setState, onUploadBackg
           <span className="text-[9px] font-medium leading-none mt-0.5">Ruimte</span>
         </button>
 
+        {/* Split Wall */}
+        <button
+          onClick={() => setTool('split_wall')}
+          className={`w-11 h-11 rounded-xl flex flex-col items-center justify-center transition ${
+            state.activeTool === 'split_wall'
+              ? 'bg-amber-500 text-slate-950 font-bold shadow'
+              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+          }`}
+          title="Muur Splitsen (Knip een muur in tweeën op klikpunt of haakse snap)"
+        >
+          <Split className="w-5 h-5" />
+          <span className="text-[8px] font-medium leading-none mt-0.5">Splits Muur</span>
+        </button>
+
         {/* Split / Cut Zone */}
         <button
           onClick={() => setTool('cut_zone')}
@@ -133,10 +148,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({ state, setState, onUploadBackg
               ? 'bg-amber-500 text-slate-950 font-bold shadow'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
           }`}
-          title="Ruimte Splitsen (Snijden)"
+          title="Ruimte / Zone Splitsen (Trek een snijlijn door een vloerzone)"
         >
           <Scissors className="w-5 h-5" />
-          <span className="text-[9px] font-medium leading-none mt-0.5">Splits</span>
+          <span className="text-[8px] font-medium leading-none mt-0.5">Splits Zone</span>
         </button>
 
         <div className="w-8 h-[1px] bg-slate-800 my-0.5" />
@@ -246,7 +261,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({ state, setState, onUploadBackg
                         [type]: val,
                       },
                       walls: prev.walls.map((w) =>
-                        w.type === type ? { ...w, thicknessCm: val } : w
+                        w.type === type ? { ...w, thicknessPx: val } : w
                       ),
                     }));
                   }}

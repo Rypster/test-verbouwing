@@ -4,12 +4,13 @@ import {
   dist,
   applyOrthoAndSnap,
   getWallClearSpan,
-  calculatePolygonArea,
+  calculateZoneNetArea,
   getPolygonCentroid,
   pointInPoly,
   splitPolygonWithLine,
   mergeAndSplitWalls,
-  getInnerRoomPolygon,
+  findWallSplitSnapPoint,
+  splitWallAtPoint,
   distToSegment,
   snapToWallOuterEdges,
   detectEnclosedRooms,
@@ -25,11 +26,10 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Cache enclosed rooms — only recompute when wall set changes (not every mousemove)
-  const cachedRooms = useMemo(
-    () => detectEnclosedRooms(state.walls),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.walls]
-  );
+const cachedRooms = useMemo(
+  () => detectEnclosedRooms(state.walls, state.wallTypeThicknesses),
+  [state.walls, state.wallTypeThicknesses]
+);
 
   // Drawing Temporary States
   const [wallChainPoints, setWallChainPoints] = useState<Point[]>([]);
@@ -176,31 +176,52 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
       return;
     }
 
-    // Auto-room detection on hover when activeTool === 'zone' (uses cached rooms)
-    if (state.activeTool === 'zone') {
-      if (zonePoints.length === 0) {
-        let smallest: Point[] | null = null;
-        let smallestArea = Infinity;
-        for (const room of cachedRooms) {
-          if (!pointInPoly(rawWorld, room)) continue;
-          let area = 0;
-          for (let i = 0; i < room.length; i++) {
-            const j = (i + 1) % room.length;
-            area += room[i].x * room[j].y - room[j].x * room[i].y;
-          }
-          area = Math.abs(area) / 2;
-          if (area < smallestArea) {
-            smallestArea = area;
-            smallest = room;
-          }
-        }
-        setHoveredRoomPolygon(smallest);
-      } else {
-        setHoveredRoomPolygon(null);
-      }
-    } else {
+    // Split wall tool hover detection
+    if (state.activeTool === 'split_wall') {
       setHoveredRoomPolygon(null);
+      const splitSnap = findWallSplitSnapPoint(rawWorld, state.walls, 30);
+      if (splitSnap) {
+        setMouseWorld(splitSnap.splitPoint);
+        const label =
+          splitSnap.snapType === 'perpendicular'
+            ? `HAAKS SPLITSEN (${splitSnap.perpWallLabel || 'Muur'})`
+            : `MUUR SPLITSEN (${splitSnap.wall.label})`;
+        setSnapIndicator({
+          point: splitSnap.splitPoint,
+          snapType: splitSnap.snapType === 'perpendicular' ? 'corner' : 'midpoint',
+          label,
+        });
+      } else {
+        setMouseWorld(rawWorld);
+        setSnapIndicator(null);
+      }
+      return;
     }
+
+// Auto-room detection on hover when activeTool === 'zone' (uses cached rooms)
+if (state.activeTool === 'zone') {
+  if (zonePoints.length === 0) {
+    let smallest: Point[] | null = null;
+    let smallestArea = Infinity;
+
+    for (const room of cachedRooms) {
+      if (!pointInPoly(rawWorld, room)) continue;
+
+      // Netto vloeroppervlak via binnenranden (zelfde dikte-logica als vrije span)
+      const roomArea = calculateZoneNetArea(room, state.walls, state.wallTypeThicknesses, state.scalePxPerMeter);
+
+      if (roomArea < smallestArea) {
+        smallestArea = roomArea;
+        smallest = room;
+      }
+    }
+    setHoveredRoomPolygon(smallest);
+  } else {
+    setHoveredRoomPolygon(null);
+  }
+} else {
+  setHoveredRoomPolygon(null);
+}
 
     // Outer edge snapping when calibrating scale
     if (state.activeTool === 'calibrate') {
@@ -329,14 +350,19 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
 
         // Prevent zero-length wall
         if (dist(p1, p2) > 5) {
-          const thicknessCm = state.wallTypeThicknesses[state.wallTypeToDraw] || 12;
+          const thicknessPx = state.wallTypeThicknesses[state.wallTypeToDraw] || 12;
+          const isOuterFace =
+            snapIndicator?.label === 'HAAKS BUITENKANT' ||
+            snapIndicator?.label === 'BUITENKANT MUUR' ||
+            snapIndicator?.label === 'BUITENRAND';
 
           // Merge collinear (incl. end-to-end), split T-junctions, reattach openings
           const mergeRes = mergeAndSplitWalls(
-            { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, type: state.wallTypeToDraw, thicknessCm },
+            { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, type: state.wallTypeToDraw, thicknessPx },
             state.walls,
             state.wallCounter,
-            state.openings
+            state.openings,
+            isOuterFace
           );
 
           setState((prev) => ({
@@ -353,79 +379,67 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
       return;
     }
 
-    // --- TOOL: ZONE (DRAW ROOM / AUTO-PLACE ENCLOSED ROOM) ---
-    if (state.activeTool === 'zone') {
-      // If hovering over an auto-detected enclosed room and no manual points started, auto-create it!
-      if (hoveredRoomPolygon && zonePoints.length === 0) {
-        const newZoneCounter = state.zoneCounter + 1;
-        const colorPresets = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6'];
-        const chosenColor = colorPresets[(newZoneCounter - 1) % colorPresets.length];
+// --- TOOL: ZONE (DRAW ROOM / AUTO-PLACE ENCLOSED ROOM) ---
+if (state.activeTool === 'zone') {
+  // 1. Automatisch ingesloten ruimte plaatsen bij hover op een gedetecteerde kamer
+  if (hoveredRoomPolygon && zonePoints.length === 0) {
+    const newZoneCounter = state.zoneCounter + 1;
+    const colorPresets = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6'];
+    const chosenColor = colorPresets[(newZoneCounter - 1) % colorPresets.length];
 
-        const innerPts = getInnerRoomPolygon(
-          hoveredRoomPolygon,
-          state.walls,
-          state.wallTypeThicknesses,
-          state.scalePxPerMeter
-        );
-        const newZone: Zone = {
-          id: `zone_${newZoneCounter}`,
-          label: `Ruimte ${newZoneCounter}`,
-          points: innerPts.length >= 3 ? innerPts : [...hoveredRoomPolygon],
-          color: chosenColor,
-          opacity: 0.5,
-          jobs: [],
-        };
+    const newZone: Zone = {
+      id: `zone_${newZoneCounter}`,
+      label: `Ruimte ${newZoneCounter}`,
+      points: [...hoveredRoomPolygon],
+      color: chosenColor,
+      opacity: 0.45,
+      jobs: [],
+    };
 
-        setState((prev) => ({
-          ...prev,
-          zoneCounter: newZoneCounter,
-          zones: [...prev.zones, newZone],
-          selectedItemIds: [newZone.id],
-          // Stay in zone mode so multiple rooms can be placed in a row
-        }));
+    setState((prev) => ({
+      ...prev,
+      zoneCounter: newZoneCounter,
+      zones: [...prev.zones, newZone],
+      selectedItemIds: [newZone.id],
+    }));
 
-        setHoveredRoomPolygon(null);
-        return;
-      }
+    setHoveredRoomPolygon(null);
+    return;
+  }
 
-      // Manual point clicking
-      if (zonePoints.length >= 3) {
-        const startPt = zonePoints[0];
-        // If clicking near start point, close polygon
-        if (dist(pt, startPt) < 20) {
-          const newZoneCounter = state.zoneCounter + 1;
-          const colorPresets = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6'];
-          const chosenColor = colorPresets[(newZoneCounter - 1) % colorPresets.length];
+  // 2. Handmatig punten plaatsen
+  if (zonePoints.length >= 3) {
+    const startPt = zonePoints[0];
+    // Sluit polygoon als er nabij het startpunt wordt geklikt
+    if (dist(pt, startPt) < 22) {
+      const newZoneCounter = state.zoneCounter + 1;
+      const colorPresets = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#14b8a6'];
+      const chosenColor = colorPresets[(newZoneCounter - 1) % colorPresets.length];
 
-          const innerPts = getInnerRoomPolygon(
-            zonePoints,
-            state.walls,
-            state.wallTypeThicknesses,
-            state.scalePxPerMeter
-          );
-          const newZone: Zone = {
-            id: `zone_${newZoneCounter}`,
-            label: `Ruimte ${newZoneCounter}`,
-            points: innerPts.length >= 3 ? innerPts : [...zonePoints],
-            color: chosenColor,
-            opacity: 0.5,
-            jobs: [],
-          };
+      const newZone: Zone = {
+        id: `zone_${newZoneCounter}`,
+        label: `Ruimte ${newZoneCounter}`,
+        points: [...zonePoints],
+        color: chosenColor,
+        opacity: 0.45,
+        jobs: [],
+      };
 
-          setState((prev) => ({
-            ...prev,
-            zoneCounter: newZoneCounter,
-            zones: [...prev.zones, newZone],
-            selectedItemIds: [newZone.id],
-          }));
+      setState((prev) => ({
+        ...prev,
+        zoneCounter: newZoneCounter,
+        zones: [...prev.zones, newZone],
+        selectedItemIds: [newZone.id],
+      }));
 
-          setZonePoints([]);
-          return;
-        }
-      }
-      setZonePoints((prev) => [...prev, pt]);
+      setZonePoints([]);
       return;
     }
+  }
+
+  setZonePoints((prev) => [...prev, pt]);
+  return;
+}
 
     // --- TOOL: CUT / SPLIT ZONE (zones only; start/end snap to walls) ---
     if (state.activeTool === 'cut_zone') {
@@ -508,6 +522,27 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
         }
 
         setCutPoints([]);
+      }
+      return;
+    }
+
+    // --- TOOL: SPLIT WALL ---
+    if (state.activeTool === 'split_wall') {
+      const splitSnap = findWallSplitSnapPoint(pt, state.walls, 35);
+      if (splitSnap) {
+        const res = splitWallAtPoint(
+          splitSnap.wall,
+          splitSnap.splitPoint,
+          state.walls,
+          state.openings,
+          state.wallCounter
+        );
+        setState((prev) => ({
+          ...prev,
+          walls: res.walls,
+          openings: res.openings,
+          wallCounter: res.newWallCounter,
+        }));
       }
       return;
     }
@@ -744,168 +779,186 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
             </g>
           ))}
 
-          {/* 2. Zones / Rooms Polygons */}
-          {state.zones.map((zone) => {
-            const isSelected = state.selectedItemIds.includes(zone.id);
-            // zone.points is already the inner (inset) polygon stored at creation
-            const areaM2 = calculatePolygonArea(zone.points, state.scalePxPerMeter);
-            const centroid = getPolygonCentroid(zone.points);
-            const labelOx = zone.labelOffset?.x ?? 0;
-            const labelOy = zone.labelOffset?.y ?? 0;
-            const pointsString = zone.points.map((p) => `${p.x},${p.y}`).join(' ');
+{/* 2. Zones / Rooms Polygons */}
+{state.zones.map((zone) => {
+  const isSelected = state.selectedItemIds.includes(zone.id);
+  const areaM2 = calculateZoneNetArea(zone.points, state.walls, state.wallTypeThicknesses, state.scalePxPerMeter);
+  const centroid = getPolygonCentroid(zone.points);
+  const labelOx = zone.labelOffset?.x ?? 0;
+  const labelOy = zone.labelOffset?.y ?? 0;
+  const pointsString = zone.points.map((p) => `${p.x},${p.y}`).join(' ');
 
-            return (
-              <g key={zone.id}>
-                <polygon
-                  points={pointsString}
-                  fill={zone.color}
-                  fillOpacity={zone.opacity}
-                  stroke={isSelected ? '#f59e0b' : zone.color}
-                  strokeWidth={isSelected ? '3' : '1.5'}
-                  strokeDasharray={isSelected ? '6,3' : 'none'}
-                  onClick={(e) => handleItemClick(e, zone.id)}
-                  className="cursor-pointer hover:fill-opacity-60 transition-all"
-                />
+  return (
+    <g key={zone.id}>
+      {/* Ruimte Vlak */}
+      <polygon
+        points={pointsString}
+        fill={zone.color}
+        fillOpacity={zone.opacity}
+        stroke={isSelected ? '#f59e0b' : zone.color}
+        strokeWidth={isSelected ? '2.5' : '1'}
+        strokeDasharray={isSelected ? '6,3' : 'none'}
+        onClick={(e) => handleItemClick(e, zone.id)}
+        className="cursor-pointer hover:fill-opacity-60 transition-all duration-150"
+      />
 
-                {/* Smaller draggable room label */}
+      {/* Verplaatsbaar Ruimtelabel Badge */}
+      <g
+        transform={`translate(${centroid.x + labelOx}, ${centroid.y + labelOy})`}
+        onMouseDown={(e) => {
+          if (e.button !== 0 || state.activeTool !== 'select') return;
+          e.stopPropagation();
+          setDraggedItemId(`zone_label_${zone.id}`);
+          setState((prev) => ({ ...prev, selectedItemIds: [zone.id] }));
+        }}
+        className={
+          state.activeTool === 'select'
+            ? 'cursor-grab active:cursor-grabbing'
+            : 'pointer-events-none'
+        }
+      >
+        <rect
+          x="-45"
+          y="-14"
+          width="90"
+          height="28"
+          rx="8"
+          fill="#020617"
+          fillOpacity="0.85"
+          stroke={isSelected ? '#f59e0b' : '#334155'}
+          strokeWidth="1.5"
+          className="shadow-md"
+        />
+        <text
+          x="0"
+          y="-2"
+          textAnchor="middle"
+          fill="#f8fafc"
+          fontSize="9.5"
+          fontWeight="700"
+        >
+          {zone.label}
+        </text>
+        <text
+          x="0"
+          y="9"
+          textAnchor="middle"
+          fill="#38bdf8"
+          fontSize="8.5"
+          fontWeight="600"
+        >
+          {areaM2} m²
+        </text>
+      </g>
+    </g>
+  );
+})}
+
+          {/* 3. Walls (Sorted by hierarchy: Scheidingswand -> Binnenmuur -> Buitengevel on top) */}
+          {(() => {
+            const wallPriority: Record<string, number> = {
+              'Scheidingswand': 1,
+              'Binnenmuur': 2,
+              'Buitengevel': 3,
+            };
+            const sortedWalls = [...state.walls].sort((a, b) => {
+              const pA = wallPriority[a.type] || 2;
+              const pB = wallPriority[b.type] || 2;
+              return pA - pB;
+            });
+
+            return sortedWalls.map((wall) => {
+              const isSelected = state.selectedItemIds.includes(wall.id);
+              const wallAngle = Math.atan2(wall.y2 - wall.y1, wall.x2 - wall.x1);
+
+              // Wall rendering style based on type
+              let strokeColor = '#64748b'; // default
+              if (wall.type === 'Buitengevel') strokeColor = '#cbd5e1';
+              if (wall.type === 'Scheidingswand') strokeColor = '#94a3b8';
+
+              const thicknessPx = wall.thicknessPx || 12;
+              const isSelectOrEraser = state.activeTool === 'select' || state.activeTool === 'eraser';
+              const showHandles = wall.type === 'Buitengevel' || isSelected;
+
+              return (
                 <g
-                  transform={`translate(${centroid.x + labelOx}, ${centroid.y + labelOy})`}
-                  onMouseDown={(e) => {
-                    if (e.button !== 0) return;
-                    if (state.activeTool !== 'select') return;
-                    e.stopPropagation();
-                    setDraggedItemId(`zone_label_${zone.id}`);
-                    setState((prev) => ({ ...prev, selectedItemIds: [zone.id] }));
-                  }}
-                  className={
-                    state.activeTool === 'select'
-                      ? 'cursor-grab active:cursor-grabbing'
-                      : 'pointer-events-none'
-                  }
+                  key={wall.id}
+                  className={isSelectOrEraser ? 'pointer-events-auto' : 'pointer-events-none'}
                 >
-                  <rect
-                    x="-42"
-                    y="-12"
-                    width="84"
-                    height="24"
-                    rx="6"
-                    fill="#0f172a"
-                    fillOpacity="0.8"
-                    stroke={isSelected ? '#f59e0b' : '#334155'}
-                    strokeWidth="1"
+                  {/* Wide invisible hit area for effortless clicking/selection */}
+                  <line
+                    x1={wall.x1}
+                    y1={wall.y1}
+                    x2={wall.x2}
+                    y2={wall.y2}
+                    stroke="transparent"
+                    strokeWidth={Math.max(28, thicknessPx + 20)}
+                    strokeLinecap="round"
+                    onClick={isSelectOrEraser ? (e) => handleItemClick(e, wall.id) : undefined}
+                    className={isSelectOrEraser ? 'cursor-pointer' : 'pointer-events-none'}
                   />
-                  <text
-                    x="0"
-                    y="-1"
-                    textAnchor="middle"
-                    fill="#f8fafc"
-                    fontSize="9"
-                    fontWeight="bold"
-                  >
-                    {zone.label}
-                  </text>
-                  <text
-                    x="0"
-                    y="9"
-                    textAnchor="middle"
-                    fill="#38bdf8"
-                    fontSize="8"
-                    fontWeight="medium"
-                  >
-                    {areaM2} m²
-                  </text>
+
+                  {/* Main Wall Line */}
+                  <line
+                    x1={wall.x1}
+                    y1={wall.y1}
+                    x2={wall.x2}
+                    y2={wall.y2}
+                    stroke={isSelected ? '#f59e0b' : strokeColor}
+                    strokeWidth={Math.max(6, thicknessPx)}
+                    strokeLinecap="square"
+                    onClick={isSelectOrEraser ? (e) => handleItemClick(e, wall.id) : undefined}
+                    className={
+                      isSelectOrEraser
+                        ? 'cursor-pointer hover:stroke-amber-400 transition'
+                        : 'pointer-events-none'
+                    }
+                  />
+
+                  {/* Dimension text drawn ON the wall stroke (clear span / vrije span) */}
+                  {(() => {
+                    const span = getWallClearSpan(
+                      wall,
+                      state.walls,
+                      state.wallTypeThicknesses,
+                      state.scalePxPerMeter
+                    );
+                    const spanPx = dist(span.p0, span.p1);
+                    if (spanPx < 28) return null;
+                    const mx = (span.p0.x + span.p1.x) / 2;
+                    const my = (span.p0.y + span.p1.y) / 2;
+                    const label = `${span.lengthMeters.toFixed(2).replace('.', ',')} m`;
+                    // Keep text upright: flip 180° when wall runs right-to-left
+                    let textDeg = (wallAngle * 180) / Math.PI;
+                    if (textDeg > 90 || textDeg < -90) textDeg += 180;
+                    return (
+                      <g transform={`translate(${mx}, ${my}) rotate(${textDeg})`}>
+                        <text
+                          x="0"
+                          y="3.5"
+                          textAnchor="middle"
+                          fill={isSelected ? '#0f172a' : '#f8fafc'}
+                          fontSize="9"
+                          fontWeight="bold"
+                          style={{ pointerEvents: 'none', userSelect: 'none' }}
+                        >
+                          {label}
+                        </text>
+                      </g>
+                    );
+                  })()}
+
+                  {/* Wall Endpoints Handles */}
+                  {showHandles && (
+                    <>
+                      <circle cx={wall.x1} cy={wall.y1} r="3" fill="#cbd5e1" />
+                      <circle cx={wall.x2} cy={wall.y2} r="3" fill="#cbd5e1" />
+                    </>
+                  )}
                 </g>
-              </g>
-            );
-          })}
-
-          {/* 3. Walls */}
-          {state.walls.map((wall) => {
-            const isSelected = state.selectedItemIds.includes(wall.id);
-            const wallAngle = Math.atan2(wall.y2 - wall.y1, wall.x2 - wall.x1);
-
-            // Wall rendering style based on type
-            let strokeColor = '#64748b'; // default
-            if (wall.type === 'Buitengevel') strokeColor = '#cbd5e1';
-            if (wall.type === 'Scheidingswand') strokeColor = '#94a3b8';
-
-            const thicknessPx = wall.thicknessCm || 12;
-            const isSelectOrEraser = state.activeTool === 'select' || state.activeTool === 'eraser';
-
-            return (
-              <g
-                key={wall.id}
-                className={isSelectOrEraser ? 'pointer-events-auto' : 'pointer-events-none'}
-              >
-                {/* Wide invisible hit area for effortless clicking/selection */}
-                <line
-                  x1={wall.x1}
-                  y1={wall.y1}
-                  x2={wall.x2}
-                  y2={wall.y2}
-                  stroke="transparent"
-                  strokeWidth={Math.max(28, thicknessPx + 20)}
-                  strokeLinecap="round"
-                  onClick={isSelectOrEraser ? (e) => handleItemClick(e, wall.id) : undefined}
-                  className={isSelectOrEraser ? 'cursor-pointer' : 'pointer-events-none'}
-                />
-
-                {/* Main Wall Line */}
-                <line
-                  x1={wall.x1}
-                  y1={wall.y1}
-                  x2={wall.x2}
-                  y2={wall.y2}
-                  stroke={isSelected ? '#f59e0b' : strokeColor}
-                  strokeWidth={Math.max(6, thicknessPx)}
-                  strokeLinecap="square"
-                  onClick={isSelectOrEraser ? (e) => handleItemClick(e, wall.id) : undefined}
-                  className={
-                    isSelectOrEraser
-                      ? 'cursor-pointer hover:stroke-amber-400 transition'
-                      : 'pointer-events-none'
-                  }
-                />
-
-                {/* Dimension text drawn ON the wall stroke (clear span / vrije span) */}
-                {(() => {
-                  const span = getWallClearSpan(
-                    wall,
-                    state.walls,
-                    state.wallTypeThicknesses,
-                    state.scalePxPerMeter
-                  );
-                  const spanPx = dist(span.p0, span.p1);
-                  if (spanPx < 28) return null;
-                  const mx = (span.p0.x + span.p1.x) / 2;
-                  const my = (span.p0.y + span.p1.y) / 2;
-                  const label = `${span.lengthMeters.toFixed(2).replace('.', ',')} m`;
-                  // Keep text upright: flip 180° when wall runs right-to-left
-                  let textDeg = (wallAngle * 180) / Math.PI;
-                  if (textDeg > 90 || textDeg < -90) textDeg += 180;
-                  return (
-                    <g transform={`translate(${mx}, ${my}) rotate(${textDeg})`}>
-                      <text
-                        x="0"
-                        y="3.5"
-                        textAnchor="middle"
-                        fill={isSelected ? '#0f172a' : '#f8fafc'}
-                        fontSize="9"
-                        fontWeight="bold"
-                        style={{ pointerEvents: 'none', userSelect: 'none' }}
-                      >
-                        {label}
-                      </text>
-                    </g>
-                  );
-                })()}
-
-                {/* Wall Endpoints Handles */}
-                <circle cx={wall.x1} cy={wall.y1} r="3" fill="#cbd5e1" />
-                <circle cx={wall.x2} cy={wall.y2} r="3" fill="#cbd5e1" />
-              </g>
-            );
-          })}
+              );
+            });
+          })()}
 
           {/* Clear-span measure line when a wall is selected (debug + verify) */}
           {(() => {
@@ -1141,49 +1194,54 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
             />
           )}
 
-          {/* Hovered Auto-Detected Room Preview */}
-          {state.activeTool === 'zone' && hoveredRoomPolygon && (
-            <g className="pointer-events-none">
-              {(() => {
-                const innerHover = getInnerRoomPolygon(
-                  hoveredRoomPolygon,
-                  state.walls,
-                  state.wallTypeThicknesses,
-                  state.scalePxPerMeter
-                );
-                const drawHover = innerHover.length >= 3 ? innerHover : hoveredRoomPolygon;
-                const c = getPolygonCentroid(drawHover);
-                const m2 = calculatePolygonArea(drawHover, state.scalePxPerMeter);
-                return (
-                  <>
-                    <polygon
-                      points={drawHover.map((p) => `${p.x},${p.y}`).join(' ')}
-                      fill="rgba(16, 185, 129, 0.35)"
-                      stroke="#10b981"
-                      strokeWidth="3"
-                      strokeDasharray="6,4"
-                    />
-                    <g transform={`translate(${c.x}, ${c.y})`}>
-                      <rect
-                        x="-90"
-                        y="-16"
-                        width="180"
-                        height="32"
-                        rx="10"
-                        fill="#020617"
-                        fillOpacity="0.9"
-                        stroke="#10b981"
-                        strokeWidth="2"
-                      />
-                      <text x="0" y="4" textAnchor="middle" fill="#34d399" fontSize="12" fontWeight="bold">
-                        Klik voor Ruimte ({m2} m²)
-                      </text>
-                    </g>
-                  </>
-                );
-              })()}
-            </g>
-          )}
+{/* Hovered Auto-Detected Room Preview */}
+{state.activeTool === 'zone' && hoveredRoomPolygon && (
+  <g className="pointer-events-none">
+    {(() => {
+      const centroid = getPolygonCentroid(hoveredRoomPolygon);
+	const areaM2 = calculateZoneNetArea(hoveredRoomPolygon, state.walls, state.wallTypeThicknesses, state.scalePxPerMeter);
+      const pointsStr = hoveredRoomPolygon.map((p) => `${p.x},${p.y}`).join(' ');
+
+      return (
+        <>
+          {/* Oplichtende kamer contour */}
+          <polygon
+            points={pointsStr}
+            fill="rgba(16, 185, 129, 0.22)"
+            stroke="#10b981"
+            strokeWidth="2.5"
+            strokeDasharray="5,3"
+          />
+
+          {/* Zwevende interactieve badge */}
+          <g transform={`translate(${centroid.x}, ${centroid.y})`}>
+            <rect
+              x="-85"
+              y="-16"
+              width="170"
+              height="32"
+              rx="10"
+              fill="#020617"
+              fillOpacity="0.9"
+              stroke="#10b981"
+              strokeWidth="1.5"
+            />
+            <text
+              x="0"
+              y="4"
+              textAnchor="middle"
+              fill="#34d399"
+              fontSize="11"
+              fontWeight="700"
+            >
+              Klik voor Ruimte ({areaM2} m²)
+            </text>
+          </g>
+        </>
+      );
+    })()}
+  </g>
+)}
 
           {/* Calibration preview line */}
           {state.activeTool === 'calibrate' && calibratePoints.length >= 1 && (
@@ -1344,7 +1402,7 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
               <rect
                 x="16"
                 y="-12"
-                width="84"
+                width={Math.max(84, (snapIndicator.label || '').length * 7 + 16)}
                 height="22"
                 rx="6"
                 fill="#020617"
@@ -1353,7 +1411,7 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
                 strokeWidth="1.5"
               />
               <text
-                x="58"
+                x={16 + Math.max(84, (snapIndicator.label || '').length * 7 + 16) / 2}
                 y="3"
                 fill={snapIndicator.snapType === 'image_line' ? '#34d399' : '#38bdf8'}
                 fontSize="10"
@@ -1368,6 +1426,14 @@ export const PlannerCanvas: React.FC<PlannerCanvasProps> = ({ state, setState })
       </svg>
 
       {/* Top Banner Helpers for Active Tools */}
+      {state.activeTool === 'split_wall' && (
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 bg-slate-900/95 backdrop-blur-md border border-amber-500/50 px-4 py-2 rounded-2xl shadow-2xl flex items-center gap-3 text-xs text-amber-200 select-none">
+          <span className="font-bold text-amber-400">✂ Muur Splitsen</span>
+          <span>
+            Beweeg over een muur en klik om hem te splitsen. Snapt automatisch haaks op kruisende/haakse muren!
+          </span>
+        </div>
+      )}
       {state.activeTool === 'calibrate' && (
         <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 bg-slate-900/95 backdrop-blur-md border border-amber-500/50 px-4 py-2 rounded-2xl shadow-2xl flex items-center gap-3 text-xs text-amber-200 select-none">
           <Ruler className="w-4 h-4 text-amber-400 animate-pulse" />

@@ -29,7 +29,7 @@ export interface Wall {
   x2: number;
   y2: number;
   type: WallType;
-  thicknessCm: number;
+  thicknessPx: number;
   heightMeters: number;
   openings: string[]; // opening IDs
   jobs: string[];     // job IDs
@@ -96,6 +96,7 @@ export interface RenovationJob {
 export type ToolMode =
   | 'select'
   | 'wall'
+  | 'split_wall'
   | 'zone'
   | 'cut_zone'
   | 'door'

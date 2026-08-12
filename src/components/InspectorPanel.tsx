@@ -250,46 +250,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({ state, setState 
           </div>
 
           {/* Dimensions */}
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="text-xs font-semibold text-slate-400 block mb-1">Dikte (px)</label>
-              <input
-                type="number"
-                value={selectedWall.thicknessCm}
-                onChange={(e) => {
-                  const val = Math.max(1, Number(e.target.value));
-                  setState((prev) => ({
-                    ...prev,
-                    wallTypeThicknesses: {
-                      ...prev.wallTypeThicknesses,
-                      [selectedWall.type]: val,
-                    },
-                    walls: prev.walls.map((w) =>
-                      w.type === selectedWall.type ? { ...w, thicknessCm: val } : w
-                    ),
-                  }));
-                }}
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-500"
-              />
-            </div>
-            <div>
-              <label className="text-xs font-semibold text-slate-400 block mb-1">Hoogte (m)</label>
-              <input
-                type="number"
-                step="0.1"
-                value={selectedWall.heightMeters}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setState((prev) => ({
-                    ...prev,
-                    walls: prev.walls.map((w) =>
-                      w.id === selectedWall.id ? { ...w, heightMeters: val } : w
-                    ),
-                  }));
-                }}
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-500"
-              />
-            </div>
+          <div>
+            <label className="text-xs font-semibold text-slate-400 block mb-1">Hoogte (m)</label>
+            <input
+              type="number"
+              step="0.1"
+              value={selectedWall.heightMeters}
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                setState((prev) => ({
+                  ...prev,
+                  walls: prev.walls.map((w) =>
+                    w.id === selectedWall.id ? { ...w, heightMeters: val } : w
+                  ),
+                }));
+              }}
+              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-500"
+            />
           </div>
 
           {/* Wall Metrics Summary */}
